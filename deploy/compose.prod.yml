@@ -1,0 +1,146 @@
+# ARTEX — runtime overlay for a supervised deployment on the user's own host.
+#
+# This file is LAYERED, not standalone:
+#   docker compose --env-file .env \
+#     -f upstream/docker-compose.yml -f compose.prod.yml [profile/down/...]
+#
+#   upstream/docker-compose.yml is an unmodified copy of the pinned revision (see
+#   deploy/PINS.md). Keeping the base verbatim means the sandbox wiring (runner on
+#   internal runner-net, docker.sock only in the runner, worker/egress-proxy
+#   build-only profile) is exactly what upstream ships; this overlay changes only
+#   what a supervised deployment needs.
+#
+# Nothing here disables isolation:
+#   - ARTEX_SANDBOX is pinned to "required"; no local fallback path is enabled.
+#   - artex mounts no docker.sock; artex-runner remains the only service that does.
+#   - The panel publishes nothing; Caddy is the single TLS entry point.
+#
+# Requires Compose >= 2.24 for `!override` / `!reset`.
+services:
+  artex:
+    image: ${ARTEX_IMAGE:?Set ARTEX_IMAGE to a digest-pinned ghcr.io reference (deploy/pins.env)}
+    # Never build the panel on the host: it is a ~6 GB image and this host is small.
+    build: !reset null
+    environment:
+      ARTEX_SANDBOX: required
+      # The login rate limit and X-Forwarded-Proto handling only believe a proxy
+      # whose peer address is listed. Caddy has a fixed address on this network.
+      ARTEX_TRUSTED_PROXIES: ${ARTEX_TRUSTED_PROXIES:-172.28.10.0/28}
+      ARTEX_SECRET_KEY: ${ARTEX_SECRET_KEY:?Set ARTEX_SECRET_KEY (openssl rand -base64 32)}
+    # No published ports: only Caddy reaches the panel, over the compose network.
+    ports: !override []
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+
+  artex-runner:
+    image: ${ARTEX_RUNNER_IMAGE:?Set ARTEX_RUNNER_IMAGE (deploy/pins.env)}
+    build: !reset null
+    environment:
+      ARTEX_WORKER_IMAGE: ${ARTEX_WORKER_IMAGE:?Set ARTEX_WORKER_IMAGE (deploy/pins.env)}
+      ARTEX_EGRESS_PROXY_IMAGE: ${ARTEX_EGRESS_PROXY_IMAGE:?Set ARTEX_EGRESS_PROXY_IMAGE (deploy/pins.env)}
+
+  # The runner instantiates these per task. These entries let
+  # `--profile build-only pull` fetch them and never run them via compose.
+  artex-worker:
+    image: ${ARTEX_WORKER_IMAGE}
+    build: !reset null
+    profiles: ["build-only"]
+  artex-egress-proxy:
+    image: ${ARTEX_EGRESS_PROXY_IMAGE}
+    build: !reset null
+    profiles: ["build-only"]
+
+  postgres:
+    # Pinned digest comes from the base file; stated here only to make the
+    # data-location contract explicit.
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artex} -d ${POSTGRES_DB:-artex}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 90s
+
+  # HTTPS entry point. ACME DNS-01 (DuckDNS) means no inbound port is required;
+  # 80/443 are published here only when this route is used. With the tunnel route
+  # this service is disabled by an extra overlay (deploy/compose.tunnel.yml).
+  caddy:
+    build:
+      context: ./caddy
+      args:
+        CADDY_VERSION: ${CADDY_VERSION:-2.10-alpine}
+        CADDY_BUILDER_VERSION: ${CADDY_BUILDER_VERSION:-2.10-builder-alpine}
+        CADDY_DOCKERD_VERSION: ${CADDY_DOCKERD_VERSION:-v2.10.2}
+    image: ${CADDY_IMAGE:-artex-caddy:local}
+    restart: unless-stopped
+    networks:
+      default:
+        ipv4_address: 172.28.10.2
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # The rendered Caddyfile is written by deploy/05-expose.sh from .env; this
+      # only names where the panel lives. No secret is passed as an env var here,
+      # so `docker inspect` never shows one.
+      ARTEX_CADDY_UPSTREAM: ${ARTEX_CADDY_UPSTREAM:-artex:8787}
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      - ./secrets:/secrets:ro
+      # ./caddy/Caddyfile is rendered on the host by deploy/05-expose.sh. Mount
+      # the directory, not the file: a file bind mount pins the inode and a
+      # re-render would leave Caddy reading the old one.
+      - ./caddy:/etc/caddy:rw
+    depends_on:
+      artex:
+        condition: service_started
+
+  # One-shot encrypted backup. Run by deploy/backup-run.sh (host) or the
+  # artex-backup workflow; never a long-lived daemon, so a failure is visible.
+  backup:
+    image: ${BACKUP_IMAGE:?Set BACKUP_IMAGE (deploy/pins.env)}
+    profiles: ["ops"]
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-artex}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-artex}
+      BACKUP_AGE_RECIPIENT: ${BACKUP_AGE_RECIPIENT:?Set BACKUP_AGE_RECIPIENT (age public key)}
+      BACKUP_OUT_DIR: /backup
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      RCLONE_REMOTE: ${RCLONE_REMOTE:-}
+      RCLONE_CONFIG: /secrets/rclone.conf
+      DOCKER_HOST: unix:///var/run/docker.sock
+      BACKUP_EXTRA_DIR: /extra
+      ARTEX_IMAGE: ${ARTEX_IMAGE:-unknown}
+      ARTEX_REVISION: ${ARTEX_REVISION:-unknown}
+      ARTEX_RUNNER_IMAGE: ${ARTEX_RUNNER_IMAGE:-unknown}
+      ARTEX_WORKER_IMAGE: ${ARTEX_WORKER_IMAGE:-unknown}
+      ARTEX_EGRESS_PROXY_IMAGE: ${ARTEX_EGRESS_PROXY_IMAGE:-unknown}
+      POSTGRES_IMAGE: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    volumes:
+      - ./backup-out:/backup
+      - ./secrets:/secrets:ro
+      - ./extra:/extra:ro
+      - ${ARTEX_DATA_DIR:-/srv/artex/data}:/artex-data:ro
+      - ${ARTEX_KEYS_DIR:-/srv/artex/keys}:/artex-keys:ro
+      - ${ARTEX_SKILLS_DIR:-/srv/artex/skills}:/artex-skills:ro
+    entrypoint: ["/bin/bash", "/scripts/backup.sh"]
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,80 @@
+# ARTEX HTTPS front, rendered from deploy/caddy/Caddyfile.tmpl by 05-expose.sh.
+#
+# Why it looks like this:
+#   - TLS with the ACME DNS-01 challenge (DuckDNS): the certificate is obtained
+#     without any inbound port, so a home/NAT/CGNAT host works.
+#   - The upstream is a docker-proxy name (res-ip), so a container restart that
+#     changes the panel's IP does not break TLS or leave Caddy with a stale DNS
+#     entry until it reloads.
+#   - Streaming: buffering is off and timeouts are long, because ARTEX's activity
+#     and log views are same-origin SSE. A buffering proxy produces the failure
+#     seen before: a page that loads and then never updates.
+#   - Uploads: 513 MB, matching the panel's documented ceiling (512 MiB file +
+#     1 MiB multipart metadata).
+#   - X-Forwarded-For is set for the login rate limit, and ARTEX only believes it
+#     once ARTEX_TRUSTED_PROXIES names this container's address (compose.prod.yml
+#     pins it to 172.28.10.0/28, and preflight asserts the match).
+{
+	email __ACME_EMAIL__
+	# Admin API stays on loopback: it can replace the running config.
+	admin 127.0.0.1:2019
+	# Keep the on-disk config in the data volume so a restart does not re-issue
+	# certificates.
+	storage file_system /data/caddy
+}
+
+# Plain HTTP: redirect, and keep the ACME HTTP-01 responder available.
+http://__ARTEX_DOMAIN__ {
+	redir https://{host}{uri} permanent
+}
+
+https://__ARTEX_DOMAIN__ {
+	tls {
+		dns duckdns {file./secrets/duckdns.token}
+		resolvers 1.1.1.1 8.8.8.8
+	}
+
+	encode zstd gzip
+
+	log {
+		output file /data/access.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+		format console
+	}
+
+	# 512 MiB file + 1 MiB multipart metadata.
+	request_body {
+		max_size 513MB
+	}
+
+	handle {
+		reverse_proxy res-ip:8787 {
+			# SSE and long-lived streams: no buffering, no read deadline.
+			flush_interval -1
+			stream_timeout 0
+			stream_close_delay 0
+			transport http {
+				read_timeout 0
+				write_timeout 0
+				keepalive 30s
+			}
+			# WebSocket upgrade for the embedded shared browser, if used.
+			header_up Connection {http.request.header.Connection}
+			header_up Upgrade {http.request.header.Upgrade}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Real-IP {remote_host}
+			# Preserve the original Host so ARTEX's same-origin check matches
+			# the page the browser loaded.
+			header_up Host {host}
+		}
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+	}
+}

@@ -1,0 +1,168 @@
+name: artex-images
+
+# Builds and publishes the four ARTEX images from a PINNED upstream commit.
+#
+# Why a separate workflow: the runtime host only pulls digest-pinned images and
+# never builds. Building on a 1 GB VM is what killed the frontend last time; a
+# hosted runner has 16 GB for this public repository.
+#
+# Why checkout the pinned SHA instead of this branch: this fork's own code is 227
+# commits behind upstream and predates the runner/worker/egress-proxy split.
+#
+# Permissions: contents:read + packages:write only. No PAT, no repo secrets are
+# needed to build. Nothing secret is baked into an image: all runtime credentials
+# come from the host .env at run time, and .dockerignore excludes .env/keys/data.
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Upstream commit SHA to build (40 hex chars)"
+        required: true
+        default: "8d05b6aff6c84680a4bbe7ded3c31ed10fa24fae"
+      tag:
+        description: "Image tag (defaults to the short SHA)"
+        required: false
+        default: ""
+      platforms:
+        description: "linux/amd64 only, or amd64 + arm64"
+        type: choice
+        options: ["linux/amd64", "linux/amd64,linux/arm64"]
+        default: "linux/amd64"
+      push:
+        description: "Push to GHCR (false = build only, no publish)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: artex-images-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/BaaRai/ARTEX.git
+  OWNER: ${{ github.repository_owner }}
+  IMAGE_PREFIX: artex
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: artex, dockerfile: Dockerfile }
+          - { name: artex-runner, dockerfile: Dockerfile.runner }
+          - { name: artex-worker, dockerfile: Dockerfile.worker }
+          - { name: artex-egress-proxy, dockerfile: Dockerfile.egress-proxy }
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          REV: ${{ inputs.revision }}
+          TAG_IN: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::revision must be a full 40-character commit SHA"; exit 1
+          fi
+          tag="${TAG_IN:-${REV:0:12}}"
+          if ! [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::invalid tag"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "artifact=artex-image-digests-${{ matrix.name }}" >> "$GITHUB_OUTPUT"
+
+      # Only the pinned commit's tree is checked out into the build context.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: BaaRai/ARTEX
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+
+      - name: Confirm checkout is the pinned commit
+        env:
+          REV: ${{ inputs.revision }}
+        run: |
+          got="$(git rev-parse HEAD)"
+          echo "checked out $got"
+          [ "$got" = "$REV" ] || { echo "::error::checkout mismatch"; exit 1; }
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # The docker driver cannot export OCI layout; keep the containerd image
+          # store enabled so build-push-action can write multi-arch manifests.
+          driver: docker-container
+
+      - name: Log in to GHCR
+        if: ${{ inputs.push }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ inputs.platforms }}
+          push: ${{ inputs.push }}
+          tags: ghcr.io/${{ env.OWNER }}/${{ matrix.name }}:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/BaaRai/ARTEX
+            org.opencontainers.image.revision=${{ inputs.revision }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+          build-args: |
+            ARTEX_VERSION=${{ steps.meta.outputs.tag }}
+            ARTEX_REVISION=${{ inputs.revision }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max
+
+      # The digest recorded here is what the runtime compose pins. Tags are not
+      # trusted at deploy time, and nothing here is secret: an image reference
+      # and its digest are public facts about a public package.
+      - name: Record digest
+        if: ${{ inputs.push }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          NAME: ${{ matrix.name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if [ -z "$DIGEST" ]; then echo "::error::no digest returned"; exit 1; fi
+          ref="ghcr.io/$OWNER/$NAME"
+          echo "${NAME}_IMAGE=${ref}@${DIGEST}" > "pin-${NAME}.env"
+          echo "${ref}@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload digest record
+        if: ${{ inputs.push }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.meta.outputs.artifact }}
+          path: pin-${{ matrix.name }}.env
+          retention-days: 30
+
+  # Exits non-zero if any image failed, so the run status is honest, and points
+  # at the digest artifacts to copy into deploy/pins.env.
+  summary:
+    needs: build
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Result
+        run: |
+          echo "### Image build result: ${{ needs.build.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Copy the four \`*_IMAGE=\` lines from the per-image digest artifacts" >> "$GITHUB_STEP_SUMMARY"
+          echo "(or from this log) into \`deploy/pins.env\`, then deploy." >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ needs.build.result }}" != "success" ]; then
+            echo "::error::at least one image failed; see the matrix legs"
+            exit 1
+          fi

@@ -1,0 +1,208 @@
+name: artex-deploy
+
+# ONE manual GitHub Actions run that provisions your host, deploys ARTEX to it,
+# and verifies it over public HTTPS.
+#
+# Read this before enabling it:
+#   * This is a DEPLOYMENT job, which the Actions terms allow. It is not hosting.
+#     The job runs for roughly 10-20 minutes, configures the host, verifies, and
+#     exits. The stack keeps running on the host afterwards, with no job holding
+#     it. There is no relaunch loop, no keep-alive, and no attempt to stretch the
+#     6-hour job limit.
+#   * Billing: this repository is public, so standard hosted runners are free. A
+#     run that is cancelled after it starts still consumes its minutes, which is
+#     one reason the job is manual and short.
+#   * GITHUB_TOKEN is contents:read only. This workflow never writes to the repo
+#     and never pushes an image.
+#
+# Repository configuration required (Settings -> Secrets and variables -> Actions):
+#
+#   Variables (public, not secret):
+#     ARTEX_DOMAIN            e.g. artex-yourname.duckdns.org
+#     ARTEX_IMAGE             ghcr.io/<owner>/artex@sha256:...
+#     ARTEX_RUNNER_IMAGE      ghcr.io/<owner>/artex-runner@sha256:...
+#     ARTEX_WORKER_IMAGE      ghcr.io/<owner>/artex-worker@sha256:...
+#     ARTEX_EGRESS_PROXY_IMAGE ghcr.io/<owner>/artex-egress-proxy@sha256:...
+#     BACKUP_IMAGE            ghcr.io/<owner>/artex-backup@sha256:...
+#     ARTEX_REVISION          the pinned upstream commit SHA
+#
+#   Secrets:
+#     ARTEX_HOST, ARTEX_USER, ARTEX_SSH_KEY
+#     POSTGRES_PASSWORD, ARTEX_RUNNER_TOKEN, ARTEX_SECRET_KEY
+#     DUCKDNS_TOKEN, ACME_EMAIL
+#     BACKUP_AGE_RECIPIENT                 (age public key; safe, kept secret anyway)
+#   Optional secrets: CLOUDFLARE_TUNNEL_TOKEN, RCLONE_CONF_B64,
+#     BACKUP_AGE_IDENTITY_B64, TLS_CERT_B64, TLS_KEY_B64
+#
+# On success the run summary tells you the URL and where the console password is
+# stored on the host. It never prints a password or a token.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type deploy to confirm a (re)deploy to the configured host"
+        required: true
+        default: ""
+      skip_provision:
+        description: "Host already has Docker (skip the install step)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: artex-deploy
+  cancel-in-progress: false
+
+env:
+  ARTEX_ROOT: /srv/artex
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Confirm intent
+        if: ${{ inputs.confirm != 'deploy' }}
+        run: |
+          echo "::error::type 'deploy' in the confirm field to run this workflow"
+          exit 1
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Stage configuration
+        env:
+          HOST: ${{ secrets.ARTEX_HOST }}
+          USER_NAME: ${{ secrets.ARTEX_USER }}
+          SSH: ${{ secrets.ARTEX_SSH_KEY }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          ARTEX_RUNNER_TOKEN: ${{ secrets.ARTEX_RUNNER_TOKEN }}
+          ARTEX_SECRET_KEY: ${{ secrets.ARTEX_SECRET_KEY }}
+          DUCKDNS_TOKEN: ${{ secrets.DUCKDNS_TOKEN }}
+          ACME_EMAIL: ${{ secrets.ACME_EMAIL }}
+          BACKUP_AGE_RECIPIENT: ${{ secrets.BACKUP_AGE_RECIPIENT }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+          BACKUP_AGE_IDENTITY_B64: ${{ secrets.BACKUP_AGE_IDENTITY_B64 }}
+          TLS_CERT_B64: ${{ secrets.TLS_CERT_B64 }}
+          TLS_KEY_B64: ${{ secrets.TLS_KEY_B64 }}
+          ARTEX_DOMAIN: ${{ vars.ARTEX_DOMAIN }}
+          ARTEX_IMAGE: ${{ vars.ARTEX_IMAGE }}
+          ARTEX_RUNNER_IMAGE: ${{ vars.ARTEX_RUNNER_IMAGE }}
+          ARTEX_WORKER_IMAGE: ${{ vars.ARTEX_WORKER_IMAGE }}
+          ARTEX_EGRESS_PROXY_IMAGE: ${{ vars.ARTEX_EGRESS_PROXY_IMAGE }}
+          BACKUP_IMAGE: ${{ vars.BACKUP_IMAGE }}
+          ARTEX_REVISION: ${{ vars.ARTEX_REVISION }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          umask 077
+          printf '%s\n' "$SSH" > ~/.ssh/artex
+          chmod 600 ~/.ssh/artex
+          ssh-keyscan -H "$HOST" 2>/dev/null > ~/.ssh/known_hosts_artex
+          {
+            echo "TARGET_HOST=$HOST"
+            echo "TARGET_USER=$USER_NAME"
+            echo "SSH_KEY_FILE=$HOME/.ssh/artex"
+            echo "KNOWN_HOSTS_FILE=$HOME/.ssh/known_hosts_artex"
+            echo "ARTEX_DOMAIN=$ARTEX_DOMAIN"
+            echo "ARTEX_IMAGE=$ARTEX_IMAGE"
+            echo "ARTEX_RUNNER_IMAGE=$ARTEX_RUNNER_IMAGE"
+            echo "ARTEX_WORKER_IMAGE=$ARTEX_WORKER_IMAGE"
+            echo "ARTEX_EGRESS_PROXY_IMAGE=$ARTEX_EGRESS_PROXY_IMAGE"
+            echo "BACKUP_IMAGE=$BACKUP_IMAGE"
+            echo "ARTEX_REVISION=$ARTEX_REVISION"
+            echo "ACME_EMAIL=$ACME_EMAIL"
+            echo "BACKUP_AGE_RECIPIENT=$BACKUP_AGE_RECIPIENT"
+          } >> "$GITHUB_ENV"
+          # Secrets go to a mode-600 file that later steps source, not to
+          # GITHUB_ENV: GITHUB_ENV values can be echoed by accident, this file is
+          # only ever sourced.
+          {
+            printf "POSTGRES_PASSWORD=%q\n" "$POSTGRES_PASSWORD"
+            printf "ARTEX_RUNNER_TOKEN=%q\n" "$ARTEX_RUNNER_TOKEN"
+            printf "ARTEX_SECRET_KEY=%q\n" "$ARTEX_SECRET_KEY"
+            printf "DUCKDNS_TOKEN=%q\n" "${DUCKDNS_TOKEN:-}"
+            printf "CLOUDFLARE_TUNNEL_TOKEN=%q\n" "${CLOUDFLARE_TUNNEL_TOKEN:-}"
+            printf "RCLONE_CONF_B64=%q\n" "${RCLONE_CONF_B64:-}"
+            printf "BACKUP_AGE_IDENTITY_B64=%q\n" "${BACKUP_AGE_IDENTITY_B64:-}"
+            printf "TLS_CERT_B64=%q\n" "${TLS_CERT_B64:-}"
+            printf "TLS_KEY_B64=%q\n" "${TLS_KEY_B64:-}"
+          } > ~/.artex-secrets
+          chmod 600 ~/.artex-secrets
+          echo "configuration staged (no value printed)"
+
+      - name: Preconditions
+        run: |
+          set -euo pipefail
+          set -a; . ~/.artex-secrets; set +a
+          for v in ARTEX_IMAGE ARTEX_RUNNER_IMAGE ARTEX_WORKER_IMAGE ARTEX_EGRESS_PROXY_IMAGE BACKUP_IMAGE; do
+            val="${!v:-}"
+            case "$val" in
+              *@sha256:*) ;;
+              *) echo "::error::$v is not digest-pinned (set it to ghcr.io/<owner>/<image>@sha256:...)"; exit 1 ;;
+            esac
+          done
+          [ -n "${ARTEX_DOMAIN:-}" ] || { echo "::error::ARTEX_DOMAIN variable is empty"; exit 1; }
+          echo "pins and domain look correct"
+
+      - name: "1/6 provision host"
+        if: ${{ !inputs.skip_provision }}
+        run: |
+          set -euo pipefail
+          set -a; . ~/.artex-secrets; set +a
+          ./deploy/01-provision.sh
+
+      - name: "2/6 install pinned release"
+        run: |
+          set -euo pipefail
+          set -a; . ~/.artex-secrets; set +a
+          ./deploy/02-install-release.sh
+
+      - name: "3/6 configure secrets and check readiness"
+        run: |
+          set -euo pipefail
+          set -a; . ~/.artex-secrets; set +a
+          # 24 characters from base64url: satisfies the 12-rune minimum and the
+          # 72-byte bcrypt ceiling, and is typeable on a tablet if ever needed.
+          ADMIN_PASSWORD="$(openssl rand -base64 40 | tr -dc 'A-Za-z0-9' | head -c 24)"
+          echo "::add-mask::$ADMIN_PASSWORD"
+          export ADMIN_PASSWORD
+          ./deploy/03-configure.sh
+          # Persist across steps without putting it in GITHUB_ENV.
+          printf 'ADMIN_PASSWORD=%q\n' "$ADMIN_PASSWORD" >> ~/.artex-secrets
+
+      - name: "4/6 start stack and claim instance"
+        run: |
+          set -euo pipefail
+          set -a; . ~/.artex-secrets; set +a
+          ./deploy/04-start.sh
+
+      - name: "5/6 configure HTTPS"
+        run: |
+          set -euo pipefail
+          set -a; . ~/.artex-secrets; set +a
+          ./deploy/05-expose.sh
+
+      - name: "6/6 verify over public HTTPS"
+        run: |
+          set -euo pipefail
+          set -a; . ~/.artex-secrets; set +a
+          ./deploy/06-verify.sh
+          {
+            echo "## ARTEX deployed"
+            echo ""
+            echo "- URL: https://${ARTEX_DOMAIN}"
+            echo "- Console password: on the host, \`sudo cat ${ARTEX_ROOT}/bootstrap/admin-password.txt\` (mode 600)"
+            echo "- Revision: ${ARTEX_REVISION}"
+            echo "- Next: sign in on the tablet, reload twice, navigate, and confirm the session persists."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        run: |
+          echo "Re-run with the same inputs; every step is idempotent."
+          echo "Then run 'artex-backup' manually with restore_test to prove recovery."

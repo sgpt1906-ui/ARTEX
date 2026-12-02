@@ -1,0 +1,68 @@
+name: artex-backup
+
+# Periodic encrypted backup, driven from Actions against the host.
+#
+# Why here and not a host cron: it is auditable, has a fixed schedule, and a
+# failed scheduled run is visible (GitHub emails the repository owner). It does
+# not depend on any job's cleanup step: the archive is written on the host by a
+# one-shot container, so killing this job cannot lose or corrupt a backup.
+#
+# Safety:
+#   - The archive is encrypted with age BEFORE it touches disk, on the host, and
+#     copied to Google Drive by rclone on the host. Nothing is uploaded as a
+#     workflow artifact and no secret reaches the log.
+#   - Rotation happens only after a successful archive and upload.
+#   - `concurrency` prevents overlapping runs.
+on:
+  schedule:
+    - cron: "20 3 * * *"   # 03:20 UTC daily
+  workflow_dispatch:
+    inputs:
+      restore_rehearsal:
+        description: "Also rehearse a restore into a throwaway project (proves the archive is usable)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: artex-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Set up SSH
+        env:
+          SSH: ${{ secrets.ARTEX_SSH_KEY }}
+          HOST: ${{ secrets.ARTEX_HOST }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          umask 077
+          printf '%s\n' "$SSH" > ~/.ssh/artex
+          ssh-keyscan -H "$HOST" 2>/dev/null > ~/.ssh/known_hosts_artex
+
+      - name: Run encrypted backup on the host
+        env:
+          TARGET_HOST: ${{ secrets.ARTEX_HOST }}
+          TARGET_USER: ${{ secrets.ARTEX_USER }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/artex -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_artex \
+              "$TARGET_USER@$TARGET_HOST" \
+              'sudo -n /srv/artex/deploy/backup-run.sh'
+
+      - name: Restore rehearsal (optional, safe: separate project)
+        if: ${{ inputs.restore_rehearsal }}
+        env:
+          TARGET_HOST: ${{ secrets.ARTEX_HOST }}
+          TARGET_USER: ${{ secrets.ARTEX_USER }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/artex -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_artex \
+              "$TARGET_USER@$TARGET_HOST" \
+              'sudo -n /srv/artex/deploy/restore-run.sh --rehearse'
