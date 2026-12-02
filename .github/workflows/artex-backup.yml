@@ -56,7 +56,7 @@ jobs:
               "$TARGET_USER@$TARGET_HOST" \
               'sudo -n /srv/artex/deploy/backup-run.sh'
 
-      - name: Restore rehearsal (optional, safe: separate project)
+      - name: "Restore rehearsal (optional; separate throwaway project)"
         if: ${{ inputs.restore_rehearsal }}
         env:
           TARGET_HOST: ${{ secrets.ARTEX_HOST }}
