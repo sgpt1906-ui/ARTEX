@@ -40,6 +40,7 @@ import { cn } from "@/lib/utils";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 import { setVisibleInterval } from "@/lib/polling";
+import { NOT_SENT as NONE, fromProfileStore as fromStore, toProfileStore as toStore } from "@/lib/llm-profile-select";
 
 // Renders a translated string, turning <b>…</b> spans into bold elements, so a sentence with emphasis stays one key.
 function rich(s: string): React.ReactNode[] {
@@ -48,11 +49,8 @@ function rich(s: string): React.ReactNode[] {
 
 // The thinking switch (thinking.type) and the thinking effort (reasoning_effort) are two [independent] fields,
 // each set on its own — some APIs have no thinking field and activate thinking via the effort parameter alone, hence the decoupling.
-// An empty string in storage = the field is [not sent]; Radix Select rejects an empty value, so the UI uses "none"
-// as the sentinel for not sent, converted to and from "" on load and save (NONE / fromStore / toStore).
-const NONE = "none";
-const fromStore = (v?: string) => (v ? v : NONE);
-const toStore = (v: string) => (v === NONE ? "" : v);
+// Empty storage means not sent. The select sentinel must NOT be the real effort
+// "none": compatible gateways use that value to explicitly disable reasoning.
 const THINKING_TYPES: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
   { value: "disabled", label: t("Disabled") },
@@ -78,6 +76,7 @@ type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "b
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: t("Not sent (default)") },
+  { value: "none", label: "none" },
   { value: "low", label: "low" },
   { value: "medium", label: "medium" },
   { value: "high", label: "high" },

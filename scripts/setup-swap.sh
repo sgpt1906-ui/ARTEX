@@ -33,7 +33,8 @@ umask 077
 cleanup() { rm -f -- "$swap_file"; }
 trap cleanup EXIT
 # dd avoids sparse files/unsupported fallocate extents on swap filesystems.
-dd if=/dev/zero of="$swap_file" bs=1M count="$((size_gib * 1024))" status=none
+# mkswap reserves a header page; add 1 MiB so usable swap meets the target.
+dd if=/dev/zero of="$swap_file" bs=1M count="$((size_gib * 1024 + 1))" status=none
 chmod 600 "$swap_file"
 mkswap "$swap_file"
 swapon "$swap_file"

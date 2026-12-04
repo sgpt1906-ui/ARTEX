@@ -11,6 +11,8 @@ on:
       - scripts/smoke-numes-setup.py
       - scripts/test-numes-setup.py
       - config/numes-profile.json
+      - web/src/lib/llm-profile-select*
+      - web/src/app/(main)/system/llm/page.tsx
 
 permissions:
   contents: read
@@ -39,6 +41,11 @@ jobs:
           bash -n scripts/setup-swap.sh
           shellcheck -S warning scripts/setup-swap.sh
           python3 scripts/test-numes-setup.py
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Check reasoning-effort form round trip
+        run: node --test web/src/lib/llm-profile-select.test.mjs
       - name: Generate private, disposable database credentials
         run: |
           umask 077
