@@ -1,114 +1,70 @@
-# ARTEX + Numes, with swap
+# ARTEX + Numes setup verification
 
-This setup follows the user-supplied Numes graph report dated 2026-12-04. Its
-measurements are observations, not provider guarantees. No API key from the report
-is included in the repository.
+The **ARTEX Numes setup verification** workflow builds and verifies a disposable
+Compose installation. It is **not a hosted public UI**, and its settings are a
+smoke-test baseline rather than a claim of best model performance.
 
-## GitHub Actions: build and verify a disposable install
+For the requested fixed public URL and state that survives temporary Actions
+runs, see [Persistent preview design](actions-persistent-preview.md). That document
+separates application images, durable state, public routing, and native password
+authentication, and identifies the external credentials needed before deployment.
 
-The **ARTEX Numes setup (swap)** workflow:
+## Disposable verification workflow
 
-1. Enables at least **8 GiB active swap** on the Ubuntu runner before building.
-   Existing swap is preserved; `/etc/fstab` is not changed.
-2. Builds the complete Docker image from the checked-out commit (embedded web UI,
-   Go backend, and the Dockerfile's bundled tools).
-3. Starts PostgreSQL 16 and ARTEX using the supported Compose deployment. Console
-   and recording-proxy ports remain loopback-only; agent isolation is not disabled.
-4. Claims the fresh install with a random disposable password, verifies the
-   protected API, and saves/activates `config/numes-profile.json`.
-5. Sets two workers and a one-task concurrency limit, restarts ARTEX, and checks
-   that the settings, profile, keys, and admin session persist.
-6. Optionally tests the saved profile against Numes if the repository Actions
-   secret **`NUMES_API_KEY`** is set. Missing key is explicitly reported as
-   **SKIPPED**, not a successful live test. No exploration/scanning tasks are run.
-7. Uploads a seven-day artifact containing the built Linux amd64 binary with its
-   embedded UI, skills, start script, profile template, SHA256SUMS, and a sanitized
-   setup report. It never uploads the database, `.env`, keys, or runtime logs.
-8. Tears down the containers, database volume, and private state.
+`.github/workflows/numes-setup.yml` is now manually triggered, not automatically
+started by pushes. It does not allocate or require swap on GitHub Actions.
 
-The session branch automatically runs this workflow when its setup files change.
-Once the workflow is on the default branch, it can also be run from **Actions →
-ARTEX Numes setup (swap) → Run workflow**, selecting the desired branch.
-A failed run on the session branch can be retried with `gh run rerun RUN_ID`.
+It builds the full Docker image from the checked-out commit, starts PostgreSQL 16
+and ARTEX privately, initializes a random disposable admin password, saves a Numes
+profile, and checks persistence after restarting the ARTEX container. It optionally
+runs a minimal provider connection test when `NUMES_API_KEY` is supplied as a
+repository Actions secret. Missing credentials are reported as skipped, not as a
+successful live provider test. No scanning tasks are started.
 
-Set the key in **Repository Settings → Secrets and variables → Actions → New
-repository secret**. The workflow has no pull-request trigger and only read access
-to repository contents. Use a dedicated low-privilege Numes key. Do not paste it
-into Git, workflow inputs, or logs.
+The workflow uploads a seven-day artifact with the built Linux amd64 binary,
+embedded UI, skills, start script, checksums, and sanitized report. The downloadable
+binary needs PostgreSQL and does not include the Docker image's external tools or
+browser dependencies. Runtime containers, data, database volume, keys, and the
+private `.env` are deleted after this **disposable** verification.
 
-**Actions is not permanent hosting.** There is no public console URL on a hosted
-runner, and the verified install is removed when the job finishes. For an
-interactive/persistent console use the same checkout on a Linux Docker host below.
-The downloadable binary requires an existing PostgreSQL database and does not
-include the Docker image's external reconnaissance tools or browser runtime.
+Do not use `scripts/smoke-numes-setup.py` to provision a public instance: it is
+specifically for fresh disposable CI stacks and generates an undisclosed password.
+Do not use its teardown steps for a persistent preview without first implementing
+and verifying the durable-state lifecycle.
 
-## Persistent Linux Docker host
+## Profile template is not an optimized deployment policy
 
-Use a native Linux filesystem with sufficient disk space (allow at least 8 GiB
-for the swap file in addition to Docker build layers and runtime data):
+`config/numes-profile.json` is the conservative baseline used by the existing
+smoke test. It uses OpenAI Chat Completions, an explicit reasoning effort of
+`none`, a 2,048-token output cap, and conservative shared rate limits. The smoke
+helper also limits workers and concurrent tasks.
+
+The user-supplied report informed that initial test; it is not a requirement to
+copy those settings into the requested deployment. The persistent preview should
+be tuned using bounded live tests of useful task throughput, answer quality,
+tool calling, latency, overload errors, reasoning settings and output budgets.
+Do not treat maximum reasoning effort or maximum concurrency as proof of better
+performance, and do not call the baseline empirically optimal.
+
+The UI now distinguishes the explicit reasoning value `none` from an omitted
+setting, so editing a saved profile no longer silently changes its meaning.
+
+## Local swap is optional
+
+For this constrained sandbox or another Linux machine that needs it:
 
 ```bash
 bash scripts/setup-swap.sh 8 /mnt/artex.swap
-cp .env.example .env
-# Edit .env: choose a strong POSTGRES_PASSWORD. Leave cloud API keys empty;
-# save the Numes credential only in the Numes profile after first-run setup.
-docker compose up -d --build
-docker compose logs artex | grep 'Setup token'
 ```
 
-If `/mnt` does not exist, choose an existing directory on a swap-capable filesystem.
-The helper refuses to overwrite any existing file and fails if `swapon` is not
-permitted. It does not claim success merely because `mkswap` succeeded. The file
-is intentionally **not persistent across reboot** unless an operator adds an
-appropriate `/etc/fstab` entry after checking the host configuration. Do not
-commit a swap file to the repository.
+Choose an existing directory on a swap-capable filesystem with enough free disk.
+The helper preserves existing swap, refuses to overwrite existing files, verifies
+activation, and does not change `/etc/fstab`. It fails if the host forbids swap;
+it does not pretend that writing a swap file alone enabled it. This is optional
+host memory management, not an ARTEX or Actions deployment prerequisite.
 
-Use an SSH tunnel for remote access:
-
-```bash
-ssh -L 8787:127.0.0.1:8787 user@your-host
-```
-
-Open `http://localhost:8787`, claim the install using its one-time token, and choose
-a strong console password. In **System → LLM**, create/activate a profile with the
-values in `config/numes-profile.json` and your new Numes API key. The template is
-also a `POST /api/llm/profiles` payload (supply `api_key` only at submission); the
-returned numeric ID is activated via `POST /api/llm/profiles/active` with `{"id":ID}`.
-Do not set just `ARTEX_LLM_*` environment variables: that path does not populate
-all of the reasoning, output-cap, and limiter settings in this profile.
-
-Set **workers = 2**, **task concurrency enabled = true**, **task concurrency limit
-= 1** in System settings. `scripts/smoke-numes-setup.py` is **only for disposable
-CI installs**: it creates an undisclosed random admin password and is not an
-interactive installation script.
-
-### Important profile choices
-
-| Setting | Value | Reason |
-| --- | --- | --- |
-| Format | `openai` | Plain `/chat/completions`, not Responses or Anthropic Messages |
-| Base URL | `https://api.numes.ai/api/v1` | ARTEX appends `/chat/completions` |
-| Model | `deepseek/deepseek-v4.1-flash:free` | Free model tested in the supplied report |
-| Reasoning effort | `none` | Explicit; blank inherits the gateway's reported high default |
-| Thinking type | blank | Do not send an unrelated thinking toggle |
-| Streaming | true | Report found streaming usable with reasoning disabled |
-| Max tokens | 2,048 | Headroom below the report's estimated ~3,200-token timeout ceiling |
-| Max tokens field | blank | Means `max_tokens`, not `max_completion_tokens` |
-| Context window K | 896 | 917,504 input tokens / 1,024; conservative reported input ceiling |
-| Shared rate limits | 2/s, 120/min | Below the reported 150–230/min sustained throughput |
-| Retries | bounded, 2-second intervals | Avoid retry storms on shared-pool overload |
-
-Worker/task caps reduce concurrency but are not a hard global six-request
-semaphore: planners, interactive chats, and other clients also use capacity.
-Limits are per ARTEX profile/provider, not a guarantee across multiple installs
-sharing the same key. Swap helps memory pressure, not provider limits or network
-latency. Long replies can still time out; break large code outputs into smaller
-turns. No embeddings endpoint is configured because the supplied report found no
-working embeddings provider.
-
-To remove swap created by the helper when the host no longer needs it:
+Remove it only after successful deactivation:
 
 ```bash
-sudo swapoff /mnt/artex.swap  # requires enough free RAM; can fail under pressure
-sudo rm /mnt/artex.swap      # only after swapoff succeeds
+sudo swapoff /mnt/artex.swap && sudo rm /mnt/artex.swap
 ```

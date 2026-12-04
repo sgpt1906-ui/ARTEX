@@ -1,18 +1,7 @@
-name: ARTEX Numes setup (swap)
+name: ARTEX Numes setup verification
 
 on:
   workflow_dispatch:
-  # Bootstrap on the session branch; no pull_request trigger can access the key.
-  push:
-    branches: [arena/cbcb454f-artex]
-    paths:
-      - .github/workflows/numes-setup.yml
-      - scripts/setup-swap.sh
-      - scripts/smoke-numes-setup.py
-      - scripts/test-numes-setup.py
-      - config/numes-profile.json
-      - web/src/lib/llm-profile-select*
-      - web/src/app/(main)/system/llm/page.tsx
 
 permissions:
   contents: read
@@ -34,8 +23,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Enable and verify 8 GiB swap
-        run: bash scripts/setup-swap.sh 8 /mnt/artex.swap
       - name: Check setup helpers
         run: |
           bash -n scripts/setup-swap.sh
@@ -88,9 +75,8 @@ jobs:
           chmod +x dist/bundle/artex dist/bundle/start.sh
           tar -C dist/bundle -czf dist/artex-numes-linux-amd64.tar.gz .
           (cd dist && sha256sum artex-numes-linux-amd64.tar.gz > SHA256SUMS)
-      - name: Record verified swap and setup summary
+      - name: Record setup summary
         run: |
-          { echo; echo 'Active swap during setup:'; swapon --show; free -h; } >> dist/setup-report.txt
           cat dist/setup-report.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -106,7 +92,6 @@ jobs:
         run: |
           docker compose ps --all
           free -h
-          swapon --show
           df -h
       - name: Tear down disposable stack and private state
         if: always()

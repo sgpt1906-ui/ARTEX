@@ -10,8 +10,9 @@ add it later in the UI.
 | Docker Compose | Docker Engine 24+ or Docker Desktop, Compose v2, buildx | You want to see and control every step |
 | Prebuilt binary or source build | Go 1.26, Node 22, an existing PostgreSQL | You cannot run Docker or want a single binary |
 
-For the Numes DeepSeek free endpoint, see [swap-enabled Numes setup](docs/numes-setup.md)
-for a verified GitHub Actions build and a persistent Linux deployment guide.
+For the Numes DeepSeek free endpoint, see [Numes setup verification](docs/numes-setup.md).
+For temporary Actions compute with durable state and a fixed hostname, see the
+[persistent preview design](docs/actions-persistent-preview.md).
 
 ## Requirements
 
