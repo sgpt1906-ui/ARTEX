@@ -1,0 +1,109 @@
+name: ARTEX Numes setup (swap)
+
+on:
+  workflow_dispatch:
+  # Bootstrap on the session branch; no pull_request trigger can access the key.
+  push:
+    branches: [arena/cbcb454f-artex]
+    paths:
+      - .github/workflows/numes-setup.yml
+      - scripts/setup-swap.sh
+      - scripts/smoke-numes-setup.py
+      - scripts/test-numes-setup.py
+      - config/numes-profile.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: numes-setup-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMPOSE_PROJECT_NAME: artex-numes-ci
+      ARTEX_BIND_ADDR: 127.0.0.1
+      ARTEX_VERSION: setup-${{ github.run_number }}
+      ARTEX_REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Enable and verify 8 GiB swap
+        run: bash scripts/setup-swap.sh 8 /mnt/artex.swap
+      - name: Check setup helpers
+        run: |
+          bash -n scripts/setup-swap.sh
+          shellcheck -S warning scripts/setup-swap.sh
+          python3 scripts/test-numes-setup.py
+      - name: Generate private, disposable database credentials
+        run: |
+          umask 077
+          python3 - <<'PY'
+          from pathlib import Path
+          import secrets
+          password = secrets.token_hex(32)
+          print(f"::add-mask::{password}")
+          Path('.env').write_text(f'POSTGRES_USER=artex\nPOSTGRES_PASSWORD={password}\nPOSTGRES_DB=artex\n')
+          PY
+          docker compose config --quiet
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build full ARTEX image from this commit
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          load: true
+          tags: artex:local
+          build-args: |
+            ARTEX_VERSION=${{ env.ARTEX_VERSION }}
+            ARTEX_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=artex-numes-setup
+          cache-to: type=gha,mode=max,scope=artex-numes-setup
+      - name: Start PostgreSQL and ARTEX
+        run: docker compose up -d --no-build
+      - name: Verify setup, authentication, profile, and restart persistence
+        env:
+          # Optional. Missing secret skips ONLY the live provider connection test.
+          # Do not use a placeholder credential, or copy the attached HTML into Git.
+          NUMES_API_KEY: ${{ secrets.NUMES_API_KEY }}
+        run: python3 scripts/smoke-numes-setup.py
+      - name: Package built binary with embedded UI
+        run: |
+          mkdir -p dist/bundle
+          container=$(docker create artex:local)
+          docker cp "$container:/app/artex" dist/bundle/artex
+          docker rm "$container"
+          cp -r skills dist/bundle/
+          cp start.sh config/numes-profile.json INSTALL.md docs/numes-setup.md dist/bundle/
+          chmod +x dist/bundle/artex dist/bundle/start.sh
+          tar -C dist/bundle -czf dist/artex-numes-linux-amd64.tar.gz .
+          (cd dist && sha256sum artex-numes-linux-amd64.tar.gz > SHA256SUMS)
+      - name: Record verified swap and setup summary
+        run: |
+          { echo; echo 'Active swap during setup:'; swapon --show; free -h; } >> dist/setup-report.txt
+          cat dist/setup-report.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: artex-numes-setup-${{ github.run_number }}
+          path: |
+            dist/artex-numes-linux-amd64.tar.gz
+            dist/SHA256SUMS
+            dist/setup-report.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Safe failure diagnostics (never dump credentials or setup-token logs)
+        if: failure()
+        run: |
+          docker compose ps --all
+          free -h
+          swapon --show
+          df -h
+      - name: Tear down disposable stack and private state
+        if: always()
+        run: |
+          docker compose down --volumes --remove-orphans
+          sudo rm -rf -- data keys
+          rm -f .env
